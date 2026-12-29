@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import {
+  closeSync,
+  mkdtempSync,
+  openSync,
+  readSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
@@ -87,6 +96,7 @@ function runChild(
   withSentry: boolean,
   dsn: string = TEST_DSN,
   env: NodeJS.ProcessEnv = {},
+  stderrFd?: number,
 ) {
   // `initSentry` swallows its own failures, so "it returned" proves nothing.
   // The marker is printed only when a client exists *and has a transport*: a
@@ -106,10 +116,12 @@ function runChild(
       cwd: REPO_ROOT,
       encoding: "utf8",
       timeout: 20_000,
-      // The `NODE_DEBUG=esm` trace with the SDK loaded is a few megabytes;
-      // the default 1 MB would fail that case with ENOBUFS instead of with
-      // the assertion it is meant to fail with.
+      // Large stderr (the `NODE_DEBUG=esm` trace) goes to a file instead, see
+      // `runWithEsmTrace`; this bound is for everything else.
       maxBuffer: 64 * 1024 * 1024,
+      ...(stderrFd === undefined
+        ? {}
+        : { stdio: ["ignore", "pipe", stderrFd] as const }),
       // A proxy in the parent's environment would take the transport off the
       // loopback DSN and onto the network, and the black-hole timings with
       // it. The SDK honours `http_proxy` even for an https DSN.
@@ -181,29 +193,116 @@ test("with no DSN, every entry point is a silent no-op", async () => {
   );
 });
 
+/**
+ * What a `NODE_DEBUG=esm` trace says about the SDK.
+ *
+ * The old check was "the trace does not contain `@sentry/`". Node 22.22 and
+ * later also print the *source* of each module they translate, as a single
+ * `source: '...'` line, and the source of `src/sentry.ts` contains
+ * `import("@sentry/node")` whether or not that import ever runs. So those
+ * lines are skipped and every other line is still matched on the bare text:
+ * that keeps the loader's `resolve` requests (the specifier `'@sentry/node'`)
+ * in scope, which show up even when the process exits before the resolved
+ * URL is printed.
+ *
+ * The trace is scanned line by line from a file instead of being held in
+ * memory: with the SDK loaded it is about 9 MB on Node 22.23 and over 100 MB
+ * on Node 24.
+ */
+type EsmTrace = {
+  status: number | null;
+  error: Error | undefined;
+  /** Whether the trace mentions our own module at all. */
+  sawOwnModule: boolean;
+  /** The first non-source line that mentions the SDK, if any. */
+  sdkLine: string | null;
+  /** The end of the trace, for failure messages. */
+  tail: string;
+};
+
+const SOURCE_LINE = /^\s*source:/;
+
+function scanEsmTrace(path: string): Pick<EsmTrace, "sawOwnModule" | "sdkLine" | "tail"> {
+  const fd = openSync(path, "r");
+  const buf = Buffer.alloc(1024 * 1024);
+  let carry = "";
+  let sawOwnModule = false;
+  let sdkLine: string | null = null;
+  let tail = "";
+  const visit = (line: string) => {
+    if (!sawOwnModule && line.includes("src/sentry")) sawOwnModule = true;
+    if (sdkLine === null && line.includes("@sentry/") && !SOURCE_LINE.test(line)) {
+      sdkLine = line.slice(0, 300);
+    }
+  };
+  try {
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      // A multi-byte character can straddle two reads; the replacement char
+      // it would turn into cannot affect an ASCII match, so it is ignored.
+      const chunk = carry + buf.toString("utf8", 0, n);
+      const lines = chunk.split("\n");
+      carry = lines.pop() ?? "";
+      for (const line of lines) visit(line);
+      tail = (tail + chunk).slice(-2000);
+    }
+    if (carry) visit(carry);
+  } finally {
+    closeSync(fd);
+  }
+  return { sawOwnModule, sdkLine, tail };
+}
+
+/** Run the sentry helpers under `NODE_DEBUG=esm` and scan the trace. */
+function runWithEsmTrace(dsn: string): EsmTrace {
+  const dir = mkdtempSync(join(tmpdir(), "tssa-esm-trace-"));
+  try {
+    const path = join(dir, "stderr.log");
+    const fd = openSync(path, "w");
+    let result;
+    try {
+      result = runChild(
+        `const { initSentry, captureError, flushSentry } = await import("./src/sentry.js");` +
+          `await initSentry(${JSON.stringify(dsn)}, "test"); captureError("test", new Error("boom"));` +
+          `await flushSentry(); process.exit(0);`,
+        false,
+        TEST_DSN,
+        { NODE_DEBUG: "esm" },
+        fd,
+      );
+    } finally {
+      closeSync(fd);
+    }
+    return { status: result.status, error: result.error, ...scanEsmTrace(path) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 test("with no DSN, the SDK is not loaded at all", () => {
   // `NODE_DEBUG=esm` makes the loader trace every resolution to stderr. The
   // trace for our own module is asserted first: without it, an empty trace
   // (the variable renamed upstream, say) would pass this for the wrong reason.
-  const result = runChild(
-    `const { initSentry, captureError, flushSentry } = await import("./src/sentry.js");` +
-      `await initSentry("", ""); captureError("test", new Error("boom"));` +
-      `await flushSentry(); process.exit(0);`,
-    false,
-    TEST_DSN,
-    { NODE_DEBUG: "esm" },
-  );
+  const trace = runWithEsmTrace("");
 
-  assert.equal(result.error, undefined);
-  assert.equal(result.status, 0, result.stderr.slice(-2000));
-  assert.ok(
-    result.stderr.includes("src/sentry"),
-    "the loader trace is empty, so this proves nothing",
-  );
-  assert.ok(
-    !result.stderr.includes("@sentry/"),
-    "the SDK was loaded without a DSN",
-  );
+  assert.equal(trace.error, undefined);
+  assert.equal(trace.status, 0, trace.tail);
+  assert.ok(trace.sawOwnModule, "the loader trace is empty, so this proves nothing");
+  assert.equal(trace.sdkLine, null, "the SDK was loaded without a DSN");
+});
+
+test("with a DSN, the same trace check does see the SDK load", () => {
+  // The counterpart of the test above: if the check stopped matching (a
+  // loader trace format change, every line looking like a source line), the
+  // "not loaded" assertion would pass no matter what. Here the SDK must load,
+  // and the same scan has to find it.
+  const trace = runWithEsmTrace(TEST_DSN);
+
+  assert.equal(trace.error, undefined);
+  assert.equal(trace.status, 0, trace.tail);
+  assert.ok(trace.sawOwnModule, "the loader trace is empty, so this proves nothing");
+  assert.notEqual(trace.sdkLine, null, "the SDK loaded, but the trace check did not notice");
 });
 
 test("events do not carry spawn arguments or captured object values", async () => {
