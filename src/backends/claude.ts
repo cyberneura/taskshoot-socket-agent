@@ -15,7 +15,7 @@
  * project / local settings are loaded) and host isolation. See the README
  * before deploying this anywhere.
  */
-import { query as claudeQuery } from "@anthropic-ai/claude-agent-sdk";
+import { query as claudeQuery, type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 
 import { config } from "../config.js";
 import { isShuttingDown, onShutdown } from "../shutdown.js";
@@ -37,6 +37,59 @@ function registerCleanup(): void {
   });
 }
 
+/**
+ * Reads a run to its end. Only a run that delivered a successful result counts
+ * as completed: the caller marks the mention handled on the strength of it.
+ */
+export async function collectRun(
+  messages: AsyncIterable<SDKMessage>,
+  resuming: boolean,
+): Promise<AgentRunResult> {
+  let result: string | undefined;
+  let sessionId = "";
+  try {
+    for await (const message of messages) {
+      if (message.type === "system" && message.subtype === "init") {
+        sessionId = message.session_id;
+      } else if (message.type === "result") {
+        // error_max_turns / error_during_execution etc. end the iteration
+        // normally instead of throwing. Treating them as a completed run
+        // would mark the mention handled with no reply ever posted, so they
+        // must surface as failures for the caller's retry path.
+        if (message.subtype !== "success") {
+          throw new Error(`agent run ended with ${message.subtype}`);
+        }
+        // An API error (a model the CLI or the account cannot use, say) is
+        // reported as "success" with is_error set and the error as the text.
+        if (message.is_error) {
+          throw new Error(`agent run ended with an error: ${message.result.slice(0, 500)}`);
+        }
+        result = message.result;
+      }
+    }
+  } catch (error) {
+    // A resume that never reached init is the definition of an unusable
+    // stored session: the SDK could not pick the conversation up.
+    throw runError(
+      error,
+      sessionId !== "",
+      sessionId || undefined,
+      resuming && sessionId === "",
+    );
+  }
+  // The iteration can also end normally without any result message, when the
+  // CLI exits early. Nothing shows that the mention was answered — nor that a
+  // stored session is unusable, so that is not reported.
+  if (result === undefined) {
+    throw runError(
+      new Error("agent run ended without a result"),
+      sessionId !== "",
+      sessionId || undefined,
+    );
+  }
+  return { result, sessionId };
+}
+
 export async function runClaude(prompt: string, options: RunOptions): Promise<AgentRunResult> {
   registerCleanup();
   // A run started now would be cut off part-way through the shutdown grace,
@@ -53,8 +106,6 @@ export async function runClaude(prompt: string, options: RunOptions): Promise<Ag
   );
 
   try {
-    let result = "";
-    let sessionId = "";
     const response = claudeQuery({
       prompt,
       options: {
@@ -74,32 +125,7 @@ export async function runClaude(prompt: string, options: RunOptions): Promise<Ag
         },
       },
     });
-    try {
-      for await (const message of response) {
-        if (message.type === "system" && message.subtype === "init") {
-          sessionId = message.session_id;
-        } else if (message.type === "result") {
-          // error_max_turns / error_during_execution etc. end the iteration
-          // normally instead of throwing. Treating them as a completed run
-          // would mark the mention handled with no reply ever posted, so they
-          // must surface as failures for the caller's retry path.
-          if (message.subtype !== "success") {
-            throw new Error(`agent run ended with ${message.subtype}`);
-          }
-          result = message.result;
-        }
-      }
-    } catch (error) {
-      // A resume that never reached init is the definition of an unusable
-      // stored session: the SDK could not pick the conversation up.
-      throw runError(
-        error,
-        sessionId !== "",
-        sessionId || undefined,
-        options.resumeSessionId !== undefined && sessionId === "",
-      );
-    }
-    return { result, sessionId };
+    return await collectRun(response, options.resumeSessionId !== undefined);
   } finally {
     clearTimeout(timeoutId);
     liveAborts.delete(abortController);
